@@ -19,12 +19,14 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable))]
 
 pub mod api;
+pub mod carrier;
 pub mod audio;
 pub mod download_pacing;
 pub mod fs;
 pub mod host;
 pub mod hostmode;
 pub mod import;
+pub mod oneos;
 pub mod opfs;
 pub mod recovery;
 pub mod recovery_policy;
@@ -139,7 +141,7 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
     eframe::WebLogger::init(log::LevelFilter::Info).ok();
     let t0 = web_time::Instant::now();
     let doc = web_sys::window().and_then(|w| w.document()).ok_or("no document")?;
-    let canvas: web_sys::HtmlCanvasElement = doc.get_element_by_id(&canvas_id).ok_or("no canvas")?.dyn_into()?;
+    let canvas = carrier::canvas(&canvas_id).ok_or("no canvas")?;
 
     // Host modes (`craft-web-host`): `?host=parent`, a same-origin page framing FilmCraft in an
     // `<iframe>`, opens files in it and stores what it saves (`host`); unframed there is no parent,
@@ -176,6 +178,7 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
         c.instance_descriptor.backends = eframe::wgpu::Backends::GL;
     }
     let runner = eframe::WebRunner::new();
+    carrier::keep(&runner);
     let host_for_app = host.clone();
     let started = runner
         .start(

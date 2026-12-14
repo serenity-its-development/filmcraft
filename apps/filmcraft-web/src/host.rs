@@ -54,16 +54,23 @@ use std::rc::Rc;
 use craft_web_host::web::{FileData, Host, Message};
 use filmcraft_engine::Session;
 
-use crate::hostmode::{MAX_OPEN_BYTES, PROJECT_OPEN_MAX, is_project, is_save_as, open_name, open_size_ok, project_open_ok};
+use crate::hostmode::{DEFAULT_OPEN_NAME, MAX_OPEN_BYTES, PROJECT_OPEN_MAX, is_project, is_save_as, open_name, open_size_ok, project_open_ok};
 
 /// The app id in the host messages (`filmcraft:ready`).
 const APP: &str = "filmcraft";
 
 /// The host bridge in host mode. Cloned into the write hook and the open listener; the state
 /// they share is behind `Rc`.
+/// Who the host is: OneOS's Craft window (`craft:*`, when it declared `__craftHost`), else `craft-web-host`'s.
+#[derive(Clone)]
+enum Via {
+    OneOs(crate::oneos::Link),
+    Upstream(Rc<Host>),
+}
+
 #[derive(Clone)]
 pub struct Bridge {
-    host: Rc<Host>,
+    host: Via,
     /// Files written since the last frame: their paths (the bytes stay in the file table,
     /// [`crate::fs::mem_bytes`], so a large export is never copied a second time).
     written: Rc<RefCell<Vec<String>>>,
@@ -77,7 +84,12 @@ impl Bridge {
     /// `data-host="page"` on the canvas, an unframed `?host=parent` page (it stays the normal app
     /// with downloads), or a parent on another origin.
     pub fn connect(canvas: &web_sys::HtmlCanvasElement) -> Option<Self> {
-        Some(Self { host: Rc::new(Host::connect(APP, canvas)?), written: Rc::default(), host_document: Rc::default() })
+        let spec = crate::oneos::Spec { app: "film", default_name: DEFAULT_OPEN_NAME, max_open_bytes: MAX_OPEN_BYTES as u32, mime: mime_of };
+        let host = match crate::oneos::Link::new(spec) {
+            Some(link) => Via::OneOs(link),
+            None => Via::Upstream(Rc::new(Host::connect(APP, canvas)?)),
+        };
+        Some(Self { host, written: Rc::default(), host_document: Rc::default() })
     }
 
     /// Install the bridge: hear the host's files, and hand the app's writes to it instead of
@@ -94,16 +106,29 @@ impl Bridge {
     /// does not repeat a state it already reported).
     pub fn sync(&self, session: &Session) {
         self.flush_saves(session);
-        self.host.post_dirty(session.is_dirty());
+        match &self.host {
+            Via::OneOs(link) => link.post_dirty(session.is_dirty()),
+            Via::Upstream(host) => host.post_dirty(session.is_dirty()),
+        }
     }
 
     pub fn post_ready(&self) {
-        let _ = self.host.post_ready(env!("CARGO_PKG_VERSION"), false);
+        match &self.host {
+            Via::OneOs(link) => link.post_ready(),
+            Via::Upstream(host) => {
+                let _ = host.post_ready(env!("CARGO_PKG_VERSION"), false);
+            }
+        }
     }
 
     /// The app couldn't start (no WebGPU or WebGL2, for example): let the host say so.
     pub fn post_failed(&self, error: &str) {
-        let _ = self.host.post_failed(error, None);
+        match &self.host {
+            Via::OneOs(link) => link.post_failed(error),
+            Via::Upstream(host) => {
+                let _ = host.post_failed(error, None);
+            }
+        }
     }
 
     /// The host's project opened: the host has this file as the document, so a Save of it goes
@@ -141,7 +166,11 @@ impl Bridge {
             // a file right back.
             let before = self.host_document.borrow().clone();
             let save_as = is_save_as(&path, before.as_deref(), current.as_deref());
-            match self.host.post_save(&name, &bytes, None, save_as) {
+            let posted = match &self.host {
+                Via::OneOs(link) => link.post_save(&name, &bytes),
+                Via::Upstream(host) => host.post_save(&name, &bytes, None, save_as).map_err(|e| format!("{e:?}")),
+            };
+            match posted {
                 // The host has this file as the document now, unless it opened another one while
                 // handling the save; a failed hand-over changes nothing, so a retry is still a Save As.
                 Ok(()) if save_as => {
@@ -159,11 +188,14 @@ impl Bridge {
     /// Hear `filmcraft:open` and open or import the file like one the user picked or dropped.
     fn listen(&self) {
         let bridge = self.clone();
-        self.host.listen(move |message| {
-            if let Message::Open { name, data } = message {
-                deliver_open(&bridge, &name, &data);
-            }
-        });
+        match &self.host {
+            Via::OneOs(link) => link.listen(move |name, array| deliver_bytes(&bridge, &name, &array), |line| crate::post(move |w, _| w.app.status(line))),
+            Via::Upstream(host) => host.listen(move |message| {
+                if let Message::Open { name, data } = message {
+                    deliver_open(&bridge, &name, &data);
+                }
+            }),
+        }
     }
 }
 
@@ -173,8 +205,13 @@ fn deliver_open(bridge: &Bridge, name: &str, data: &FileData) {
     let FileData::Bytes(array) = data else {
         return rejected_open("FilmCraft reads bytes, not a File".to_string());
     };
-    // The data's own length, as a number: a 4 GiB view must not wrap to 0 and pass the check.
-    let len = data.size() as u64;
+    deliver_bytes(bridge, name, array);
+}
+
+/// Open the host's bytes: a project like File › Open, anything else imported like a drop.
+fn deliver_bytes(bridge: &Bridge, name: &str, array: &js_sys::Uint8Array) {
+    // The view's own length, as a number: a 4 GiB view must not wrap to 0 and pass the check.
+    let len = js_sys::Reflect::get(array, &"length".into()).ok().and_then(|v| v.as_f64()).unwrap_or(f64::MAX) as u64;
     if !open_size_ok(len) {
         return rejected_open(format!("{len} bytes is over the {} MiB host open limit", MAX_OPEN_BYTES >> 20));
     }
@@ -217,6 +254,19 @@ fn blob_from_bytes(view: &js_sys::Uint8Array) -> Option<web_sys::Blob> {
     let opts = web_sys::BlobPropertyBag::new();
     opts.set_type("application/octet-stream");
     web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &opts).ok()
+}
+
+/// The media type a saved file goes under (OneOS).
+fn mime_of(name: &str) -> &'static str {
+    match name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).as_deref() {
+        Some("fcproj") => "application/x-filmcraft-project",
+        Some("otio") => "application/x-otio+json",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("wav") => "audio/wav",
+        Some("png") => "image/png",
+        _ => "application/octet-stream",
+    }
 }
 
 fn file_name(path: &str) -> String {
