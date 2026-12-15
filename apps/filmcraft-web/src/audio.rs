@@ -56,7 +56,9 @@ impl Handle {
         let weak = Rc::downgrade(&h.0);
         wasm_bindgen_futures::spawn_local(async move {
             let r: Result<web_sys::AudioWorkletNode, JsValue> = async {
-                JsFuture::from(ctx.audio_worklet()?.add_module("audio-worklet.js")?).await?;
+                // Hosted frameless, a relative URL resolves against the host's page, not the editor's /libs dir.
+                let url = crate::carrier::libs().map_or_else(|| "audio-worklet.js".to_string(), |l| format!("{l}/audio-worklet.js"));
+                JsFuture::from(ctx.audio_worklet()?.add_module(&url)?).await?;
                 let o = web_sys::AudioWorkletNodeOptions::new();
                 o.set_number_of_inputs(0);
                 o.set_number_of_outputs(1);
